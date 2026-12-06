@@ -11,9 +11,10 @@ const String backendUrl = "https://gantry-keue.onrender.com/analyze";
 const String targetDeviceName = "MAGNET_GANTRY_01";
 
 void main() {
-  runApp(const MaterialApp(
+  runApp(MaterialApp(
     debugShowCheckedModeBanner: false,
-    home: GantryHomePage(),
+    theme: ThemeData.dark(useMaterial3: true),
+    home: const GantryHomePage(),
   ));
 }
 
@@ -30,16 +31,22 @@ class _GantryHomePageState extends State<GantryHomePage> {
   final ImagePicker _picker = ImagePicker();
 
   BluetoothCharacteristic? _txChar;
+  XFile? _currentPhoto;
   String _status = "Connecting to gantry...";
+  String _lastAnswer = "Take a photo of a document to get started.";
   bool _busy = false;
+  bool _connected = false;
 
   @override
   void initState() {
     super.initState();
+    _tts.awaitSpeakCompletion(true);
+    _tts.setSpeechRate(0.48);
     _initAndAutoConnect();
   }
 
   Future<void> _speak(String text) async {
+    await _tts.stop();
     await _tts.speak(text);
   }
 
@@ -62,10 +69,20 @@ class _GantryHomePageState extends State<GantryHomePage> {
             }
           }
           await _sendBle("HOME");
-          setState(() => _status = "Ready! Tap anywhere to ask.");
-          await _speak("Ready. Tap the screen to take a photo and ask.");
+          if (!mounted) return;
+          setState(() {
+            _connected = true;
+            _status = "Gantry Connected";
+          });
+          await _speak("Ready. Tap Take New Photo to begin.");
           return;
         }
+      }
+    });
+
+    Future.delayed(const Duration(seconds: 7), () {
+      if (!_connected && mounted) {
+        setState(() => _status = "Gantry not found (offline mode)");
       }
     });
   }
@@ -75,52 +92,77 @@ class _GantryHomePageState extends State<GantryHomePage> {
     await _txChar!.write(utf8.encode("$cmd\n"), withoutResponse: true);
   }
 
-  Future<void> _onBigButtonPressed() async {
+  Future<void> _captureAndAsk() async {
     if (_busy) return;
     setState(() {
       _busy = true;
-      _status = "Taking photo...";
+      _status = "Opening camera...";
     });
-
     try {
       final XFile? photo = await _picker.pickImage(source: ImageSource.camera);
       if (photo == null) {
         setState(() {
           _busy = false;
-          _status = "Cancelled. Tap to try again.";
+          _status = _connected ? "Gantry Connected" : "Ready";
         });
         return;
       }
+      setState(() => _currentPhoto = photo);
+      await _askQuestionOnCurrentPhoto(alreadyBusy: true);
+    } catch (e) {
+      setState(() {
+        _busy = false;
+        _lastAnswer = "Camera error: $e";
+      });
+    }
+  }
 
-      setState(() => _status = "Listening for your question...");
-      await _speak("Ask your question now.");
+  Future<void> _askQuestionOnCurrentPhoto({bool alreadyBusy = false, bool findBall = false}) async {
+    if (_busy && !alreadyBusy) return;
+    if (_currentPhoto == null) {
+      await _speak("Please take a photo first.");
+      return;
+    }
 
+    setState(() {
+      _busy = true;
+      _status = findBall ? "Finding colored ball..." : "Listening...";
+    });
+
+    try {
       String question = "Where do I sign?";
-      final available = await _stt.initialize();
-      if (available) {
-        await _stt.listen(
-          onResult: (res) {
-            if (res.recognizedWords.isNotEmpty) {
-              question = res.recognizedWords;
-            }
-          },
-          listenFor: const Duration(seconds: 5),
-        );
-        await Future.delayed(const Duration(seconds: 5));
-        await _stt.stop();
+      if (!findBall) {
+        await _speak("Ask your question now.");
+        final available = await _stt.initialize();
+        if (available) {
+          await _stt.listen(
+            onResult: (res) {
+              if (res.recognizedWords.isNotEmpty) {
+                question = res.recognizedWords;
+              }
+            },
+            listenFor: const Duration(seconds: 6),
+          );
+          await Future.delayed(const Duration(seconds: 6));
+          await _stt.stop();
+        }
       }
 
-      setState(() => _status = "Analyzing...");
+      setState(() => _status = "Analyzing document...");
       final req = http.MultipartRequest("POST", Uri.parse(backendUrl))
         ..fields["question"] = question
-        ..files.add(await http.MultipartFile.fromPath("image", File(photo.path).path));
+        ..fields["find_ball"] = findBall.toString()
+        ..files.add(await http.MultipartFile.fromPath("image", File(_currentPhoto!.path).path));
 
       final streamed = await req.send();
       final body = await streamed.stream.bytesToString();
       final data = jsonDecode(body) as Map<String, dynamic>;
 
       final answer = (data["spoken_answer"] ?? "Done.") as String;
-      setState(() => _status = answer);
+      setState(() {
+        _lastAnswer = answer;
+        _status = _connected ? "Gantry Connected" : "Done";
+      });
       await _speak(answer);
 
       if (data["move_magnet"] == true && data["x"] != null && data["y"] != null) {
@@ -129,7 +171,10 @@ class _GantryHomePageState extends State<GantryHomePage> {
         await _sendBle("GOTO ${x.toStringAsFixed(4)} ${y.toStringAsFixed(4)}");
       }
     } catch (e) {
-      setState(() => _status = "Error: $e");
+      setState(() {
+        _lastAnswer = "Error: $e";
+        _status = "Error";
+      });
       await _speak("Sorry, something went wrong. Please try again.");
     } finally {
       setState(() => _busy = false);
@@ -139,35 +184,143 @@ class _GantryHomePageState extends State<GantryHomePage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      backgroundColor: Colors.black,
+      backgroundColor: const Color(0xFF0F172A),
       body: SafeArea(
-        child: InkWell(
-          onTap: _onBigButtonPressed,
-          child: Container(
-            width: double.infinity,
-            height: double.infinity,
-            padding: const EdgeInsets.all(24),
-            alignment: Alignment.center,
-            child: Column(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                Icon(
-                  _busy ? Icons.hourglass_top : Icons.mic,
-                  size: 120,
-                  color: Colors.amber,
-                ),
-                const SizedBox(height: 32),
-                Text(
-                  _status,
-                  textAlign: TextAlign.center,
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontSize: 26,
-                    fontWeight: FontWeight.bold,
+        child: Padding(
+          padding: const EdgeInsets.all(20),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              // Status Bar
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF1E293B),
+                  borderRadius: BorderRadius.circular(16),
+                  border: Border.all(
+                    color: _connected ? Colors.greenAccent : Colors.white24,
                   ),
                 ),
-              ],
-            ),
+                child: Row(
+                  children: [
+                    Icon(
+                      _connected ? Icons.bluetooth_connected : Icons.bluetooth_searching,
+                      color: _connected ? Colors.greenAccent : Colors.amber,
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Text(
+                        _status,
+                        style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+                      ),
+                    ),
+                    if (_busy)
+                      const SizedBox(
+                        width: 20,
+                        height: 20,
+                        child: CircularProgressIndicator(strokeWidth: 2.5),
+                      ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 16),
+
+              // Answer + Photo Preview Card
+              Expanded(
+                flex: 3,
+                child: Container(
+                  padding: const EdgeInsets.all(18),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF1E293B),
+                    borderRadius: BorderRadius.circular(20),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      if (_currentPhoto != null) ...[
+                        ClipRRect(
+                          borderRadius: BorderRadius.circular(12),
+                          child: Image.file(
+                            File(_currentPhoto!.path),
+                            height: 110,
+                            width: double.infinity,
+                            fit: BoxFit.cover,
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                      ],
+                      Expanded(
+                        child: SingleChildScrollView(
+                          child: Text(
+                            _lastAnswer,
+                            style: const TextStyle(fontSize: 20, height: 1.4, color: Colors.white),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 16),
+
+              // Button 1: Take New Photo & Ask
+              Expanded(
+                flex: 2,
+                child: ElevatedButton.icon(
+                  onPressed: _busy ? null : _captureAndAsk,
+                  icon: const Icon(Icons.camera_alt, size: 36),
+                  label: const Text(
+                    "Take New Photo & Ask",
+                    style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold),
+                  ),
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: const Color(0xFF2563EB),
+                    foregroundColor: Colors.white,
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 12),
+
+              // Button 2: Ask Follow-up Question on Current Photo
+              Expanded(
+                flex: 2,
+                child: ElevatedButton.icon(
+                  onPressed: (_busy || _currentPhoto == null)
+                      ? null
+                      : () => _askQuestionOnCurrentPhoto(),
+                  icon: const Icon(Icons.mic, size: 36),
+                  label: const Text(
+                    "Ask About Current Photo",
+                    style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold),
+                  ),
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: const Color(0xFF059669),
+                    foregroundColor: Colors.white,
+                    disabledBackgroundColor: Colors.white12,
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 12),
+
+              // Button 3: Find Colored Ball
+              SizedBox(
+                height: 56,
+                child: OutlinedButton.icon(
+                  onPressed: (_busy || _currentPhoto == null)
+                      ? null
+                      : () => _askQuestionOnCurrentPhoto(findBall: true),
+                  icon: const Icon(Icons.gps_fixed),
+                  label: const Text("Re-Lock Magnet to Colored Ball", style: TextStyle(fontSize: 16)),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: Colors.amber,
+                    side: const BorderSide(color: Colors.amber),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+                  ),
+                ),
+              ),
+            ],
           ),
         ),
       ),
