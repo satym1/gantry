@@ -33,9 +33,10 @@ class _GantryHomePageState extends State<GantryHomePage> {
   BluetoothCharacteristic? _txChar;
   XFile? _currentPhoto;
   String _status = "Connecting to gantry...";
-  String _lastAnswer = "Take a photo of a document to get started.";
+  String _lastAnswer = "Say 'Start' or tap anywhere to begin.";
   bool _busy = false;
   bool _connected = false;
+  bool _ballLocked = false;
 
   @override
   void initState() {
@@ -74,7 +75,7 @@ class _GantryHomePageState extends State<GantryHomePage> {
             _connected = true;
             _status = "Gantry Connected";
           });
-          await _speak("Ready. Tap Take New Photo to begin.");
+          await _speak("Ready. Tap anywhere and say Start.");
           return;
         }
       }
@@ -82,7 +83,7 @@ class _GantryHomePageState extends State<GantryHomePage> {
 
     Future.delayed(const Duration(seconds: 7), () {
       if (!_connected && mounted) {
-        setState(() => _status = "Gantry not found (offline mode)");
+        setState(() => _status = "Offline mode (no gantry)");
       }
     });
   }
@@ -92,76 +93,126 @@ class _GantryHomePageState extends State<GantryHomePage> {
     await _txChar!.write(utf8.encode("$cmd\n"), withoutResponse: true);
   }
 
-  Future<void> _captureAndAsk() async {
-    if (_busy) return;
-    setState(() {
-      _busy = true;
-      _status = "Opening camera...";
-    });
-    try {
-      final XFile? photo = await _picker.pickImage(source: ImageSource.camera);
-      if (photo == null) {
-        setState(() {
-          _busy = false;
-          _status = _connected ? "Gantry Connected" : "Ready";
-        });
-        return;
-      }
-      setState(() => _currentPhoto = photo);
-      await _askQuestionOnCurrentPhoto(alreadyBusy: true);
-    } catch (e) {
-      setState(() {
-        _busy = false;
-        _lastAnswer = "Camera error: $e";
-      });
-    }
+  Future<String> _listenOnce({int seconds = 5}) async {
+    String spoken = "";
+    final available = await _stt.initialize();
+    if (!available) return spoken;
+    await _stt.listen(
+      onResult: (res) {
+        if (res.recognizedWords.isNotEmpty) {
+          spoken = res.recognizedWords;
+        }
+      },
+      listenFor: Duration(seconds: seconds),
+    );
+    await Future.delayed(Duration(seconds: seconds));
+    await _stt.stop();
+    return spoken.trim();
   }
 
-  Future<void> _askQuestionOnCurrentPhoto({bool alreadyBusy = false, bool findBall = false}) async {
-    if (_busy && !alreadyBusy) return;
-    if (_currentPhoto == null) {
-      await _speak("Please take a photo first.");
+  Future<Map<String, dynamic>> _callBackend(XFile photo, {required String question, required bool findBall}) async {
+    final req = http.MultipartRequest("POST", Uri.parse(backendUrl))
+      ..fields["question"] = question
+      ..fields["find_ball"] = findBall.toString()
+      ..files.add(await http.MultipartFile.fromPath("image", File(photo.path).path));
+
+    final streamed = await req.send();
+    final body = await streamed.stream.bytesToString();
+    return jsonDecode(body) as Map<String, dynamic>;
+  }
+
+  Future<void> _captureAndLockBall() async {
+    setState(() {
+      _status = "Taking photo...";
+      _ballLocked = false;
+    });
+
+    final XFile? photo = await _picker.pickImage(source: ImageSource.camera);
+    if (photo == null) {
+      setState(() => _status = "Cancelled");
+      await _speak("Camera cancelled. Tap anywhere to try again.");
       return;
     }
 
     setState(() {
-      _busy = true;
-      _status = findBall ? "Finding colored ball..." : "Listening...";
+      _currentPhoto = photo;
+      _status = "Locating colored ball...";
     });
+    await _speak("Checking ball position.");
+
+    final data = await _callBackend(photo, question: "Find ball", findBall: true);
+    if (data["move_magnet"] == true && data["x"] != null && data["y"] != null) {
+      final x = (data["x"] as num).toDouble();
+      final y = (data["y"] as num).toDouble();
+      await _sendBle("GOTO ${x.toStringAsFixed(4)} ${y.toStringAsFixed(4)}");
+      setState(() {
+        _ballLocked = true;
+        _lastAnswer = "Ball locked! Ask a question, or say New Photo or Reanalyze.";
+        _status = "Ball Locked";
+      });
+      await _speak("Ball locked. Tap anywhere and ask your question.");
+    } else {
+      setState(() {
+        _ballLocked = false;
+        _lastAnswer = "Ball not found. Please place the colored ball on the board and say Start.";
+        _status = "Ball Not Found";
+      });
+      await _speak("Ball not found. Please place the ball on the board, then tap and say Start.");
+    }
+  }
+
+  Future<void> _onTapAnywhere() async {
+    if (_busy) return;
+    setState(() => _busy = true);
 
     try {
-      String question = "Where do I sign?";
-      if (!findBall) {
-        await _speak("Ask your question now.");
-        final available = await _stt.initialize();
-        if (available) {
-          await _stt.listen(
-            onResult: (res) {
-              if (res.recognizedWords.isNotEmpty) {
-                question = res.recognizedWords;
-              }
-            },
-            listenFor: const Duration(seconds: 6),
-          );
-          await Future.delayed(const Duration(seconds: 6));
-          await _stt.stop();
+      if (_currentPhoto == null || !_ballLocked) {
+        await _speak("Say Start to take a photo, or I will open the camera now.");
+        final cmd = (await _listenOnce(seconds: 4)).toLowerCase();
+        if (cmd.isEmpty || cmd.contains("start") || cmd.contains("photo") || cmd.contains("click")) {
+          await _captureAndLockBall();
+        } else {
+          await _speak("Say Start to begin.");
         }
+        return;
       }
 
-      setState(() => _status = "Analyzing document...");
-      final req = http.MultipartRequest("POST", Uri.parse(backendUrl))
-        ..fields["question"] = question
-        ..fields["find_ball"] = findBall.toString()
-        ..files.add(await http.MultipartFile.fromPath("image", File(_currentPhoto!.path).path));
+      setState(() => _status = "Listening...");
+      await _speak("Listening. Ask your question, or say New Photo or Reanalyze.");
+      final spoken = await _listenOnce(seconds: 6);
+      final lower = spoken.toLowerCase();
 
-      final streamed = await req.send();
-      final body = await streamed.stream.bytesToString();
-      final data = jsonDecode(body) as Map<String, dynamic>;
+      if (lower.isEmpty) {
+        await _speak("I didn't hear anything. Tap anywhere to try again.");
+        return;
+      }
 
+      if (lower.contains("new photo") || lower.contains("another photo") || lower.contains("click photo") || lower.contains("start")) {
+        await _captureAndLockBall();
+        return;
+      }
+
+      if (lower.contains("reanalyze") || lower.contains("find ball") || lower.contains("locate ball")) {
+        setState(() => _status = "Reanalyzing ball...");
+        final data = await _callBackend(_currentPhoto!, question: "Find ball", findBall: true);
+        if (data["move_magnet"] == true && data["x"] != null && data["y"] != null) {
+          final x = (data["x"] as num).toDouble();
+          final y = (data["y"] as num).toDouble();
+          await _sendBle("GOTO ${x.toStringAsFixed(4)} ${y.toStringAsFixed(4)}");
+          await _speak("Re-locked onto the ball.");
+        } else {
+          await _speak("Could not find the ball. Place it on the board and say New Photo.");
+        }
+        return;
+      }
+
+      // Normal question about the current document
+      setState(() => _status = "Thinking...");
+      final data = await _callBackend(_currentPhoto!, question: spoken, findBall: false);
       final answer = (data["spoken_answer"] ?? "Done.") as String;
       setState(() {
         _lastAnswer = answer;
-        _status = _connected ? "Gantry Connected" : "Done";
+        _status = _connected ? "Gantry Connected" : "Ready";
       });
       await _speak(answer);
 
@@ -175,9 +226,9 @@ class _GantryHomePageState extends State<GantryHomePage> {
         _lastAnswer = "Error: $e";
         _status = "Error";
       });
-      await _speak("Sorry, something went wrong. Please try again.");
+      await _speak("Sorry, something went wrong. Tap anywhere to try again.");
     } finally {
-      setState(() => _busy = false);
+      if (mounted) setState(() => _busy = false);
     }
   }
 
@@ -186,141 +237,90 @@ class _GantryHomePageState extends State<GantryHomePage> {
     return Scaffold(
       backgroundColor: const Color(0xFF0F172A),
       body: SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.all(20),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              // Status Bar
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-                decoration: BoxDecoration(
-                  color: const Color(0xFF1E293B),
-                  borderRadius: BorderRadius.circular(16),
-                  border: Border.all(
-                    color: _connected ? Colors.greenAccent : Colors.white24,
-                  ),
-                ),
-                child: Row(
-                  children: [
-                    Icon(
-                      _connected ? Icons.bluetooth_connected : Icons.bluetooth_searching,
-                      color: _connected ? Colors.greenAccent : Colors.amber,
-                    ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: Text(
-                        _status,
-                        style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
-                      ),
-                    ),
-                    if (_busy)
-                      const SizedBox(
-                        width: 20,
-                        height: 20,
-                        child: CircularProgressIndicator(strokeWidth: 2.5),
-                      ),
-                  ],
-                ),
-              ),
-              const SizedBox(height: 16),
-
-              // Answer + Photo Preview Card
-              Expanded(
-                flex: 3,
-                child: Container(
-                  padding: const EdgeInsets.all(18),
+        child: InkWell(
+          onTap: _onTapAnywhere,
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
                   decoration: BoxDecoration(
                     color: const Color(0xFF1E293B),
-                    borderRadius: BorderRadius.circular(20),
+                    borderRadius: BorderRadius.circular(16),
+                    border: Border.all(
+                      color: _connected ? Colors.greenAccent : Colors.white24,
+                    ),
                   ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
+                  child: Row(
                     children: [
-                      if (_currentPhoto != null) ...[
-                        ClipRRect(
-                          borderRadius: BorderRadius.circular(12),
-                          child: Image.file(
-                            File(_currentPhoto!.path),
-                            height: 110,
-                            width: double.infinity,
-                            fit: BoxFit.cover,
-                          ),
-                        ),
-                        const SizedBox(height: 12),
-                      ],
+                      Icon(
+                        _connected ? Icons.bluetooth_connected : Icons.bluetooth_searching,
+                        color: _connected ? Colors.greenAccent : Colors.amber,
+                      ),
+                      const SizedBox(width: 12),
                       Expanded(
-                        child: SingleChildScrollView(
-                          child: Text(
-                            _lastAnswer,
-                            style: const TextStyle(fontSize: 20, height: 1.4, color: Colors.white),
-                          ),
+                        child: Text(
+                          _status,
+                          style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
                         ),
                       ),
+                      if (_busy)
+                        const SizedBox(
+                          width: 20,
+                          height: 20,
+                          child: CircularProgressIndicator(strokeWidth: 2.5),
+                        ),
                     ],
                   ),
                 ),
-              ),
-              const SizedBox(height: 16),
-
-              // Button 1: Take New Photo & Ask
-              Expanded(
-                flex: 2,
-                child: ElevatedButton.icon(
-                  onPressed: _busy ? null : _captureAndAsk,
-                  icon: const Icon(Icons.camera_alt, size: 36),
-                  label: const Text(
-                    "Take New Photo & Ask",
-                    style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold),
-                  ),
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: const Color(0xFF2563EB),
-                    foregroundColor: Colors.white,
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-                  ),
-                ),
-              ),
-              const SizedBox(height: 12),
-
-              // Button 2: Ask Follow-up Question on Current Photo
-              Expanded(
-                flex: 2,
-                child: ElevatedButton.icon(
-                  onPressed: (_busy || _currentPhoto == null)
-                      ? null
-                      : () => _askQuestionOnCurrentPhoto(),
-                  icon: const Icon(Icons.mic, size: 36),
-                  label: const Text(
-                    "Ask About Current Photo",
-                    style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold),
-                  ),
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: const Color(0xFF059669),
-                    foregroundColor: Colors.white,
-                    disabledBackgroundColor: Colors.white12,
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+                const SizedBox(height: 24),
+                Expanded(
+                  child: Container(
+                    padding: const EdgeInsets.all(20),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF1E293B),
+                      borderRadius: BorderRadius.circular(24),
+                    ),
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Icon(
+                          _busy ? Icons.graphic_eq : Icons.touch_app,
+                          size: 84,
+                          color: _ballLocked ? Colors.greenAccent : Colors.amber,
+                        ),
+                        const SizedBox(height: 20),
+                        if (_currentPhoto != null) ...[
+                          ClipRRect(
+                            borderRadius: BorderRadius.circular(12),
+                            child: Image.file(
+                              File(_currentPhoto!.path),
+                              height: 120,
+                              width: double.infinity,
+                              fit: BoxFit.cover,
+                            ),
+                          ),
+                          const SizedBox(height: 16),
+                        ],
+                        Text(
+                          _lastAnswer,
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(fontSize: 21, height: 1.4, color: Colors.white),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
-              ),
-              const SizedBox(height: 12),
-
-              // Button 3: Find Colored Ball
-              SizedBox(
-                height: 56,
-                child: OutlinedButton.icon(
-                  onPressed: (_busy || _currentPhoto == null)
-                      ? null
-                      : () => _askQuestionOnCurrentPhoto(findBall: true),
-                  icon: const Icon(Icons.gps_fixed),
-                  label: const Text("Re-Lock Magnet to Colored Ball", style: TextStyle(fontSize: 16)),
-                  style: OutlinedButton.styleFrom(
-                    foregroundColor: Colors.amber,
-                    side: const BorderSide(color: Colors.amber),
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-                  ),
+                const SizedBox(height: 16),
+                const Text(
+                  "Tap anywhere • Say 'Start', 'New Photo', 'Reanalyze', or ask a question",
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: Colors.white60, fontSize: 14),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),
