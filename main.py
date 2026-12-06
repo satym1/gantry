@@ -121,7 +121,7 @@ async def analyze_document(
     )
 
     resp = client.models.generate_content(
-        model="gemini-2.5-flash",
+        model="gemini-3.5-flash-lite",
         contents=[
             types.Part.from_bytes(data=jpg_buf.tobytes(), mime_type="image/jpeg"),
             prompt,
