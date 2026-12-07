@@ -1,10 +1,10 @@
 import 'dart:convert';
 import 'dart:io';
+import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 import 'package:flutter_tts/flutter_tts.dart';
 import 'package:http/http.dart' as http;
-import 'package:image_picker/image_picker.dart';
 import 'package:speech_to_text/speech_to_text.dart';
 
 const String backendUrl = "https://gantry-keue.onrender.com/analyze";
@@ -28,8 +28,8 @@ class GantryHomePage extends StatefulWidget {
 class _GantryHomePageState extends State<GantryHomePage> {
   final FlutterTts _tts = FlutterTts();
   final SpeechToText _stt = SpeechToText();
-  final ImagePicker _picker = ImagePicker();
 
+  CameraController? _camController;
   BluetoothCharacteristic? _txChar;
   XFile? _currentPhoto;
   String _status = "Connecting to gantry...";
@@ -43,7 +43,24 @@ class _GantryHomePageState extends State<GantryHomePage> {
     super.initState();
     _tts.awaitSpeakCompletion(true);
     _tts.setSpeechRate(0.48);
+    _initCamera();
     _initAndAutoConnect();
+  }
+
+  Future<void> _initCamera() async {
+    try {
+      final cams = await availableCameras();
+      if (cams.isNotEmpty) {
+        _camController = CameraController(cams.first, ResolutionPreset.high, enableAudio: false);
+        await _camController!.initialize();
+      }
+    } catch (_) {}
+  }
+
+  @override
+  void dispose() {
+    _camController?.dispose();
+    super.dispose();
   }
 
   Future<void> _speak(String text) async {
@@ -123,16 +140,20 @@ class _GantryHomePageState extends State<GantryHomePage> {
 
   Future<void> _captureAndLockBall() async {
     setState(() {
-      _status = "Taking photo...";
+      _status = "Auto-capturing photo...";
       _ballLocked = false;
     });
 
-    final XFile? photo = await _picker.pickImage(source: ImageSource.camera);
-    if (photo == null) {
-      setState(() => _status = "Cancelled");
-      await _speak("Camera cancelled. Tap anywhere to try again.");
+    if (_camController == null || !_camController!.value.isInitialized) {
+      await _initCamera();
+    }
+    if (_camController == null || !_camController!.value.isInitialized) {
+      setState(() => _status = "Camera unavailable");
+      await _speak("Camera is not ready. Please allow camera permission.");
       return;
     }
+
+    final XFile photo = await _camController!.takePicture();
 
     setState(() {
       _currentPhoto = photo;
